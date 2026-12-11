@@ -39,6 +39,22 @@ const mockUuidHelper = {
   isValidUuid: jest.fn(),
 };
 
+// Prisma client is generated as CommonJS; under ESM jest (package "type": "module") it
+// cannot be loaded, so stub the builder that every postgres model/helper imports.
+await jest.unstable_mockModule('../../builders/database/prismaBuilder.js', () => ({
+  default: {},
+}));
+
+await jest.unstable_mockModule('../../models/db/postgres/Notification.js', () => ({
+  default: {
+    findAll: jest.fn(),
+    findById: jest.fn(),
+    create: jest.fn(),
+    update: jest.fn(),
+    deleteOne: jest.fn(),
+  },
+}));
+
 await jest.unstable_mockModule('../../core/CoreControler.js', () => ({
   default: mockCoreControllerClass,
 }));
