@@ -1,10 +1,11 @@
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import HttpStatusCodes from '../../enums/HttpStatusCodes.js';
-import mongoose from 'mongoose';
 
 // Mock dependencies before imports
-const mockTenant = {
-  _id: '507f1f77bcf86cd799439011',
+const VALID_TENANT_ID = '550e8400-e29b-41d4-a716-446655440000';
+
+const buildTenant = () => ({
+  id: VALID_TENANT_ID,
   name: 'test-tenant',
   shopify: {
     apiKey: {
@@ -20,17 +21,17 @@ const mockTenant = {
       authTag: 'auth-tag',
     },
   },
-};
+});
 
+let mockTenant = buildTenant();
+
+// ConfigMiddleware uses the Postgres Tenant model, whose findById resolves to a plain object.
 const mockTenantModel = {
-  findById: jest.fn().mockReturnValue({
-    select: jest.fn().mockReturnThis(),
-    lean: jest.fn().mockResolvedValue(mockTenant),
-  }),
+  findById: jest.fn(),
 };
 
 const mockCryptoHelper = {
-  decrypt: jest.fn().mockReturnValue('decrypted-api-key'),
+  decrypt: jest.fn(),
 };
 
 const mockCoreController = {
@@ -39,7 +40,13 @@ const mockCoreController = {
 
 const mockCoreControllerClass = jest.fn().mockImplementation(() => mockCoreController);
 
-await jest.unstable_mockModule('../../models/db/Tenant.js', () => ({
+// Prisma client is generated as CommonJS; under ESM jest (package "type": "module") it
+// cannot be loaded, so stub the builder in case anything imports it transitively.
+await jest.unstable_mockModule('../../builders/database/prismaBuilder.js', () => ({
+  default: {},
+}));
+
+await jest.unstable_mockModule('../../models/db/postgres/Tenant.js', () => ({
   default: mockTenantModel,
 }));
 
@@ -66,6 +73,9 @@ describe('ConfigMiddleware', () => {
     mockRes = {};
     mockNext = jest.fn();
     jest.clearAllMocks();
+    mockTenant = buildTenant();
+    mockTenantModel.findById.mockResolvedValue(mockTenant);
+    mockCryptoHelper.decrypt.mockReturnValue('decrypted-api-key');
   });
 
   afterEach(() => {
@@ -74,7 +84,7 @@ describe('ConfigMiddleware', () => {
 
   describe('setConfigViaTenantId', () => {
     it('should set tenant config when valid tenant ID is provided', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       mockReq.headers['x-tenant-id'] = tenantId;
 
       await ConfigMiddleware.setConfigViaTenantId(mockReq, mockRes, mockNext);
@@ -82,12 +92,13 @@ describe('ConfigMiddleware', () => {
       expect(mockTenantModel.findById).toHaveBeenCalledWith(tenantId);
       expect(mockCryptoHelper.decrypt).toHaveBeenCalledWith(mockTenant.shopify.apiKey);
       expect(mockReq.tenant).toBeDefined();
+      expect(mockReq.tenant.shopify.decryptedApiKey).toBe('decrypted-api-key');
       expect(mockReq.tenant.shopify.decyrptedApiKey).toBe('decrypted-api-key');
       expect(mockNext).toHaveBeenCalled();
     });
 
     it('should use req.get when header is not in headers object', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       mockReq.get.mockReturnValue(tenantId);
 
       await ConfigMiddleware.setConfigViaTenantId(mockReq, mockRes, mockNext);
@@ -107,26 +118,24 @@ describe('ConfigMiddleware', () => {
       expect(mockNext).not.toHaveBeenCalled();
     });
 
-    it('should return BAD_REQUEST when tenant ID is invalid ObjectId', async () => {
+    it('should return BAD_REQUEST when tenant ID is not a valid UUID', async () => {
       mockReq.headers['x-tenant-id'] = 'invalid-id';
 
       await ConfigMiddleware.setConfigViaTenantId(mockReq, mockRes, mockNext);
 
       expect(mockCoreController.response).toHaveBeenCalledWith(mockRes, {
         status: HttpStatusCodes.BAD_REQUEST,
-        info: 'Invalid mongo object id format.',
+        info: 'Invalid UUID format.',
       });
+      expect(mockTenantModel.findById).not.toHaveBeenCalled();
       expect(mockNext).not.toHaveBeenCalled();
     });
 
     it('should return NOT_FOUND when tenant is not found', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       mockReq.headers['x-tenant-id'] = tenantId;
 
-      mockTenantModel.findById.mockReturnValue({
-        select: jest.fn().mockReturnThis(),
-        lean: jest.fn().mockResolvedValue(null),
-      });
+      mockTenantModel.findById.mockResolvedValue(null);
 
       await ConfigMiddleware.setConfigViaTenantId(mockReq, mockRes, mockNext);
 
@@ -137,24 +146,17 @@ describe('ConfigMiddleware', () => {
       expect(mockNext).not.toHaveBeenCalled();
     });
 
-    it('should select encrypted fields from tenant', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+    it('should not decrypt when tenant has no shopify apiKey yet', async () => {
+      const tenantId = VALID_TENANT_ID;
       mockReq.headers['x-tenant-id'] = tenantId;
-
-      const selectMock = jest.fn().mockReturnThis();
-      const leanMock = jest.fn().mockResolvedValue(mockTenant);
-      
-      mockTenantModel.findById.mockReturnValue({
-        select: selectMock,
-        lean: leanMock,
-      });
+      mockTenantModel.findById.mockResolvedValue({ ...mockTenant, shopify: {} });
 
       await ConfigMiddleware.setConfigViaTenantId(mockReq, mockRes, mockNext);
 
-      expect(selectMock).toHaveBeenCalledWith('+shopify.apiKey.encryptedData');
-      expect(selectMock).toHaveBeenCalledWith('+shopify.apiKey.iv');
-      expect(selectMock).toHaveBeenCalledWith('+shopify.apiKey.authTag');
-      // ConfigMiddleware only selects shopify.apiKey fields, not nebim.password
+      expect(mockCryptoHelper.decrypt).not.toHaveBeenCalled();
+      expect(mockReq.tenant).toBeDefined();
+      expect(mockReq.tenant.shopify.decryptedApiKey).toBeUndefined();
+      expect(mockNext).toHaveBeenCalled();
     });
   });
 });
