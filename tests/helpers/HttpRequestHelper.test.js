@@ -37,17 +37,24 @@ await jest.unstable_mockModule('../../core/CoreHelper.js', () => ({
 
 const { default: HttpRequestHelper } = await import('../../helpers/HttpRequestHelper.js');
 
+// HttpRequestHelper applies a default timeout (45s, overridable via HTTP_TIMEOUT_MS or config.timeout).
+const DEFAULT_TIMEOUT_MS = 45000;
+
 describe('HttpRequestHelper', () => {
   let helper;
+  const originalHttpTimeout = process.env.HTTP_TIMEOUT_MS;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    delete process.env.HTTP_TIMEOUT_MS;
     helper = new HttpRequestHelper();
     helper.logger = mockLogHelper;
   });
 
   afterEach(() => {
     jest.clearAllMocks();
+    if (originalHttpTimeout === undefined) delete process.env.HTTP_TIMEOUT_MS;
+    else process.env.HTTP_TIMEOUT_MS = originalHttpTimeout;
   });
 
   describe('get', () => {
@@ -63,7 +70,7 @@ describe('HttpRequestHelper', () => {
       const result = await helper.get(url);
 
       expect(mockStringHelper.generateUUID).toHaveBeenCalled();
-      expect(mockAxios.get).toHaveBeenCalledWith(url);
+      expect(mockAxios.get).toHaveBeenCalledWith(url, { timeout: DEFAULT_TIMEOUT_MS });
       expect(mockLogHelper.info4).toHaveBeenCalled();
       expect(mockLogHelper.info3).toHaveBeenCalled();
       expect(result).toEqual(response);
@@ -85,7 +92,19 @@ describe('HttpRequestHelper', () => {
 
       await helper.get(url, config);
 
-      expect(mockAxios.get).toHaveBeenCalledWith(url, config);
+      expect(mockAxios.get).toHaveBeenCalledWith(url, { ...config, timeout: DEFAULT_TIMEOUT_MS });
+    });
+
+    it('should honor HTTP_TIMEOUT_MS and explicit config.timeout', async () => {
+      const url = 'https://api.example.com/data';
+      mockAxios.get.mockResolvedValue({ status: 200, data: {} });
+
+      process.env.HTTP_TIMEOUT_MS = '1000';
+      await helper.get(url);
+      expect(mockAxios.get).toHaveBeenLastCalledWith(url, { timeout: 1000 });
+
+      await helper.get(url, { timeout: 250 });
+      expect(mockAxios.get).toHaveBeenLastCalledWith(url, { timeout: 250 });
     });
 
     it('should mask tokens in headers', async () => {
@@ -125,7 +144,7 @@ describe('HttpRequestHelper', () => {
       const result = await helper.post(url, data);
 
       expect(mockStringHelper.generateUUID).toHaveBeenCalled();
-      expect(mockAxios.post).toHaveBeenCalledWith(url, data);
+      expect(mockAxios.post).toHaveBeenCalledWith(url, data, { timeout: DEFAULT_TIMEOUT_MS });
       expect(mockLogHelper.info4).toHaveBeenCalled();
       expect(mockLogHelper.info3).toHaveBeenCalled();
       expect(result).toEqual(response);
@@ -146,7 +165,7 @@ describe('HttpRequestHelper', () => {
       const result = await helper.gpost(url, data);
 
       expect(mockStringHelper.generateUUID).toHaveBeenCalled();
-      expect(mockAxios.post).toHaveBeenCalledWith(url, data);
+      expect(mockAxios.post).toHaveBeenCalledWith(url, data, { timeout: DEFAULT_TIMEOUT_MS });
       expect(mockLogHelper.info4).toHaveBeenCalled();
       expect(mockLogHelper.info3).toHaveBeenCalled();
       expect(result).toEqual(response);

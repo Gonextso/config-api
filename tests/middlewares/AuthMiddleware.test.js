@@ -1,12 +1,13 @@
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import HttpStatusCodes from '../../enums/HttpStatusCodes.js';
-import mongoose from 'mongoose';
 
 // Mock dependencies before imports
 const originalEnv = process.env;
 
-const mockTenant = {
-  _id: '507f1f77bcf86cd799439011',
+const VALID_TENANT_ID = '550e8400-e29b-41d4-a716-446655440000';
+
+const buildTenant = () => ({
+  id: VALID_TENANT_ID,
   name: 'test-tenant',
   shopify: {
     apiKey: {
@@ -16,22 +17,21 @@ const mockTenant = {
       hash: 'hashed-api-key',
     },
   },
+});
+
+let mockTenant = buildTenant();
+
+// AuthMiddleware uses the Postgres Tenant model, whose finders resolve to plain objects.
+const mockTenantModel = {
+  findById: jest.fn(),
+  findOne: jest.fn(),
 };
 
-const mockTenantModel = {
-  findById: jest.fn().mockReturnValue({
-    select: jest.fn().mockReturnThis(),
-    lean: jest.fn().mockResolvedValue(mockTenant),
-  }),
-  findOne: jest.fn().mockReturnValue({
-    select: jest.fn().mockReturnThis(),
-    lean: jest.fn().mockResolvedValue(mockTenant),
-  }),
-};
+const mockLogger = { warn: jest.fn(), info: jest.fn(), error: jest.fn() };
 
 const mockCryptoHelper = {
   hashKey: jest.fn(),
-  decrypt: jest.fn().mockReturnValue('decrypted-api-key'),
+  decrypt: jest.fn(),
   createShopifyWebhookHmac: jest.fn(),
 };
 
@@ -52,8 +52,18 @@ const mockCoreControllerClass = jest.fn().mockImplementation(() => mockCoreContr
 
 const mockIsAxiosError = jest.fn();
 
-await jest.unstable_mockModule('../../models/db/Tenant.js', () => ({
+// Prisma client is generated as CommonJS; under ESM jest (package "type": "module") it
+// cannot be loaded, so stub the builder in case anything imports it transitively.
+await jest.unstable_mockModule('../../builders/database/prismaBuilder.js', () => ({
+  default: {},
+}));
+
+await jest.unstable_mockModule('../../models/db/postgres/Tenant.js', () => ({
   default: mockTenantModel,
+}));
+
+await jest.unstable_mockModule('../../helpers/LogHelper.js', () => ({
+  default: jest.fn().mockImplementation(() => mockLogger),
 }));
 
 await jest.unstable_mockModule('../../helpers/CryptoHelper.js', () => ({
@@ -84,6 +94,7 @@ describe('AuthMiddleware', () => {
       ...originalEnv,
       ADMIN_API_KEY: 'hashed-admin-key',
     };
+    delete process.env.ADMIN_UI_SECRET;
 
     mockReq = {
       headers: {},
@@ -93,7 +104,11 @@ describe('AuthMiddleware', () => {
     mockRes = {};
     mockNext = jest.fn();
     jest.clearAllMocks();
+    mockTenant = buildTenant();
+    mockTenantModel.findById.mockResolvedValue(mockTenant);
+    mockTenantModel.findOne.mockResolvedValue(mockTenant);
     mockCryptoHelper.hashKey.mockReturnValue('hashed-key');
+    mockCryptoHelper.decrypt.mockReturnValue('decrypted-api-key');
   });
 
   afterEach(() => {
@@ -140,26 +155,6 @@ describe('AuthMiddleware', () => {
       mockReq.headers['x-api-key'] = 'api-key';
       mockCryptoHelper.hashKey.mockReturnValue('hashed-api-key');
 
-      mockTenantModel.findOne.mockReturnValue({
-        select: jest.fn().mockReturnThis(),
-      });
-
-      // Mock the chain: findOne().select().select().select() returns tenant
-      const selectMock = jest.fn().mockReturnThis();
-      mockTenantModel.findOne.mockReturnValue({
-        select: selectMock,
-      });
-      
-      // Override select to return tenant on last call
-      selectMock
-        .mockReturnValueOnce({
-          select: selectMock,
-        })
-        .mockReturnValueOnce({
-          select: selectMock,
-        })
-        .mockReturnValueOnce(mockTenant);
-
       await AuthMiddleware.isShopifyAuthenticated(mockReq, mockRes, mockNext);
 
       expect(mockCryptoHelper.hashKey).toHaveBeenCalledWith('api-key');
@@ -175,23 +170,13 @@ describe('AuthMiddleware', () => {
     it('should return UNAUTHORIZED when tenant is not found', async () => {
       mockReq.headers['x-api-key'] = 'api-key';
       mockCryptoHelper.hashKey.mockReturnValue('hashed-api-key');
-
-      const selectMock = jest.fn().mockReturnThis();
-      mockTenantModel.findOne.mockReturnValue({
-        select: selectMock,
-      });
-      
-      selectMock
-        .mockReturnValueOnce({
-          select: selectMock,
-        })
-        .mockReturnValueOnce({
-          select: selectMock,
-        })
-        .mockReturnValueOnce(null);
+      mockTenantModel.findOne.mockResolvedValue(null);
 
       await AuthMiddleware.isShopifyAuthenticated(mockReq, mockRes, mockNext);
 
+      expect(mockTenantModel.findOne).toHaveBeenCalledWith({
+        'shopify.apiKey.hash': 'hashed-api-key',
+      });
       expect(mockCoreController.response).toHaveBeenCalledWith(mockRes, {
         status: HttpStatusCodes.UNAUTHORIZED,
         info: 'Unauthorized access',
@@ -200,23 +185,10 @@ describe('AuthMiddleware', () => {
     });
 
     it('should return UNAUTHORIZED when API key is missing', async () => {
-      const selectMock = jest.fn().mockReturnThis();
-      mockTenantModel.findOne.mockReturnValue({
-        select: selectMock,
-      });
-      
-      selectMock
-        .mockReturnValueOnce({
-          select: selectMock,
-        })
-        .mockReturnValueOnce({
-          select: selectMock,
-        })
-        .mockReturnValueOnce(null);
-
       await AuthMiddleware.isShopifyAuthenticated(mockReq, mockRes, mockNext);
 
-      expect(mockCryptoHelper.hashKey).toHaveBeenCalledWith('');
+      expect(mockCryptoHelper.hashKey).not.toHaveBeenCalled();
+      expect(mockTenantModel.findOne).not.toHaveBeenCalled();
       expect(mockCoreController.response).toHaveBeenCalledWith(mockRes, {
         status: HttpStatusCodes.UNAUTHORIZED,
         info: 'Unauthorized access',
@@ -227,7 +199,7 @@ describe('AuthMiddleware', () => {
 
   describe('validateIdToken', () => {
     it('should validate id token and set tenant and access token', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       const idToken = 'test-id-token';
       const accessToken = 'test-access-token';
 
@@ -235,19 +207,15 @@ describe('AuthMiddleware', () => {
       mockReq.headers['x-tenant-id'] = tenantId;
       mockShopifyGqlAPI.getAccessToken.mockResolvedValue(accessToken);
 
-      // Note: The code has a bug on line 88 - it uses `error` instead of `callError`
-      // This will cause a ReferenceError if callError is null but we try to access error.message
-      // For this test, we expect it to throw or handle the error
-      try {
-        await AuthMiddleware.validateIdToken(mockReq, mockRes, mockNext);
-        // If it doesn't throw, verify the success path
-        expect(mockTenantModel.findById).toHaveBeenCalledWith(tenantId);
-        expect(mockShopifyGqlAPIClass).toHaveBeenCalledWith(mockTenant);
-        expect(mockShopifyGqlAPI.getAccessToken).toHaveBeenCalledWith(mockTenant.name, idToken);
-      } catch (error) {
-        // If it throws due to the bug, that's expected
-        expect(error.message).toBeDefined();
-      }
+      await AuthMiddleware.validateIdToken(mockReq, mockRes, mockNext);
+
+      expect(mockTenantModel.findById).toHaveBeenCalledWith(tenantId);
+      expect(mockShopifyGqlAPIClass).toHaveBeenCalledWith(mockTenant);
+      expect(mockShopifyGqlAPI.getAccessToken).toHaveBeenCalledWith(mockTenant.name, idToken);
+      expect(mockReq.tenant).toBe(mockTenant);
+      expect(mockReq.shopify.access_token).toBe(accessToken);
+      expect(mockReq.tenant.shopify.decryptedApiKey).toBe('decrypted-api-key');
+      expect(mockNext).toHaveBeenCalled();
     });
 
     it('should return BAD_REQUEST when tenant ID is missing', async () => {
@@ -270,13 +238,13 @@ describe('AuthMiddleware', () => {
 
       expect(mockCoreController.response).toHaveBeenCalledWith(mockRes, {
         status: HttpStatusCodes.BAD_REQUEST,
-        info: 'Invalid mongo object id format.',
+        info: 'Invalid UUID format.',
       });
       expect(mockNext).not.toHaveBeenCalled();
     });
 
     it('should return UNAUTHORIZED when id token is missing', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       mockReq.headers['x-tenant-id'] = tenantId;
 
       await AuthMiddleware.validateIdToken(mockReq, mockRes, mockNext);
@@ -288,14 +256,11 @@ describe('AuthMiddleware', () => {
     });
 
     it('should return NOT_FOUND when tenant is not found', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       mockReq.headers['x-api-key'] = 'id-token';
       mockReq.headers['x-tenant-id'] = tenantId;
 
-      mockTenantModel.findById.mockReturnValue({
-        select: jest.fn().mockReturnThis(),
-        lean: jest.fn().mockResolvedValue(null),
-      });
+      mockTenantModel.findById.mockResolvedValue(null);
 
       await AuthMiddleware.validateIdToken(mockReq, mockRes, mockNext);
 
@@ -307,7 +272,7 @@ describe('AuthMiddleware', () => {
     });
 
     it('should handle axios errors from getAccessToken', async () => {
-      const tenantId = '507f1f77bcf86cd799439011';
+      const tenantId = VALID_TENANT_ID;
       const idToken = 'test-id-token';
       const axiosError = {
         status: 401,
@@ -321,9 +286,10 @@ describe('AuthMiddleware', () => {
 
       await AuthMiddleware.validateIdToken(mockReq, mockRes, mockNext);
 
-      // The code has a bug: it uses `error` instead of `callError` on line 88
-      // But if callError exists and is axios error, it should return response
-      expect(mockCoreController.response).toHaveBeenCalled();
+      expect(mockIsAxiosError).toHaveBeenCalledWith(axiosError);
+      expect(mockCoreController.response).toHaveBeenCalledWith(mockRes, {
+        status: { code: 401, message: 'Unauthorized' },
+      });
       expect(mockNext).not.toHaveBeenCalled();
     });
   });
